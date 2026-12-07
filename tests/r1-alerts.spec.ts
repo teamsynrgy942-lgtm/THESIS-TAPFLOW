@@ -29,7 +29,7 @@ async function routeAlerts(page: Page, accessToken: string, respond: (route: Rou
     expect(request.headers()['accept-profile']).toBe('public');
     expect(request.headers().authorization === `Bearer ${accessToken}`).toBe(true);
     const url = new URL(request.url());
-    expect(url.searchParams.get('code')).toBe(`in.(${code},R2_UNAUTHORIZED_WATER_FLOW)`);
+    expect(url.searchParams.get('code')).toBe(`in.(${code},R2_UNAUTHORIZED_WATER_FLOW,R3_CONTINUOUS_WATER_USAGE)`);
     await respond(route, url);
   });
 }

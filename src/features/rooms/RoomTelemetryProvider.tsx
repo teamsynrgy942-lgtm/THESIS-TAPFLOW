@@ -26,7 +26,7 @@ function SelectedRoomTelemetryProvider({ room, children }: {
   const [telemetry, setTelemetry] = useState(createRoomTelemetry);
   const [refreshing, setRefreshing] = useState(Boolean(room));
   const [now, setNow] = useState(Date.now);
-  const [chartRange, setChartRange] = useState<PulseChartRange>('30m');
+  const [chartRange, setChartRange] = useState<PulseChartRange>('15m');
 
   useEffect(() => {
     if (!room) return;
@@ -34,6 +34,8 @@ function SelectedRoomTelemetryProvider({ room, children }: {
     const controller = new AbortController();
     let pending = false;
     let refreshQueued = false;
+    // Server receipt time of the newest chart row; later refreshes only read rows from here on.
+    let chartCursor: number | null = null;
     async function refresh(queueIfPending = false) {
       if (controller.signal.aborted) return;
       setNow(Date.now());
@@ -44,10 +46,20 @@ function SelectedRoomTelemetryProvider({ room, children }: {
       pending = true;
       setRefreshing(true);
       const window = pulseChartWindow(chartRange, Date.now());
+      const fetchedFrom = chartCursor != null && chartCursor > window.start ? chartCursor : undefined;
       try {
-        const report = await readRoomTelemetry(selectedRoom, controller.signal, window);
-        if (!controller.signal.aborted) setTelemetry((previous) => applyRoomTelemetryReport(previous, report, window));
+        const report = await readRoomTelemetry(selectedRoom, controller.signal, { start: fetchedFrom ?? window.start, end: window.end });
+        // After any failed read, start over with a full read of the selected period.
+        if (report.status !== 'complete' || report.chart.status === 'error') chartCursor = null;
+        else {
+          for (const row of report.chart.rows) {
+            const timestamp = row.received_at ? Date.parse(row.received_at) : NaN;
+            if (Number.isFinite(timestamp)) chartCursor = Math.max(chartCursor ?? timestamp, timestamp);
+          }
+        }
+        if (!controller.signal.aborted) setTelemetry((previous) => applyRoomTelemetryReport(previous, report, window, fetchedFrom));
       } catch {
+        chartCursor = null;
         if (!controller.signal.aborted) setTelemetry((previous) => applyRoomTelemetryReport(previous, {
           status: 'blocked', checkedAt: new Date().toISOString(),
           error: { kind: 'network', code: 'REQUEST_FAILED', message: 'Could not refresh room telemetry.' },

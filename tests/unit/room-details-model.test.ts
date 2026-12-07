@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formatActivityTime, selectRoomAlerts } from '../../src/features/rooms/room-details-model.ts';
 import type { AlertRecord } from '../../src/features/alerts/alert-model.ts';
-import { applyRoomTelemetryReport, buildPulseChart, createRoomTelemetry, formatPulseTimestamp, latestRoomReading, pulseChartSamples, pulseChartWindow } from '../../src/features/rooms/room-telemetry.ts';
+import { applyRoomTelemetryReport, buildPulseChart, createRoomTelemetry, bucketPulseSamples, formatPulseTimestamp, latestPulseBurst, latestRoomReading, pulseBucketLabel, pulseChartBucketMs, pulseChartSamples, pulseChartWindow } from '../../src/features/rooms/room-telemetry.ts';
 import type { FlowReading, RoomTelemetryReport, TelemetryError } from '../../src/features/telemetry/telemetry-types.ts';
 
 test('related alerts contain only active alerts for the selected room', () => {
@@ -101,25 +101,26 @@ const chartSample = (age: number, pulses = 1, sampleMs: number | null = 15000): 
 });
 
 test('chart ranges are rolling wall-clock windows with inclusive boundaries and no fallback to days-old readings', () => {
-  const readings = [chartSample(0), chartSample(30 * 60_000), chartSample(30 * 60_000 + 1), chartSample(-1), chartSample(4 * 24 * 60 * 60_000)];
-  const short = pulseChartWindow('30m', chartNow);
-  assert.deepEqual(short, { start: chartNow - 1_800_000, end: chartNow });
-  assert.deepEqual(buildPulseChart(readings, short).samples.map((sample) => sample.reading.id), [1_800_000, 0]);
+  const readings = [chartSample(0), chartSample(15 * 60_000), chartSample(15 * 60_000 + 1), chartSample(-1), chartSample(4 * 24 * 60 * 60_000)];
+  const short = pulseChartWindow('15m', chartNow);
+  assert.deepEqual(short, { start: chartNow - 900_000, end: chartNow });
+  assert.deepEqual(buildPulseChart(readings, short).samples.map((sample) => sample.reading.id), [900_000, 0]);
   assert.equal(pulseChartWindow('1h', chartNow).start, chartNow - 3_600_000);
   assert.equal(pulseChartWindow('24h', chartNow).start, chartNow - 86_400_000);
+  assert.equal(pulseChartWindow('7d', chartNow).start, chartNow - 7 * 86_400_000);
   assert.equal(buildPulseChart([chartSample(4 * 86_400_000)], short).samples.length, 0);
 });
 
 test('chronological chart segments connect exactly 45-second gaps but break larger gaps and preserve isolated zero samples', () => {
   const readings = [chartSample(0, 0), chartSample(45_001, 7), chartSample(90_001, 3), chartSample(105_001, 2)];
-  const chart = buildPulseChart(readings, pulseChartWindow('30m', chartNow));
+  const chart = buildPulseChart(readings, pulseChartWindow('1h', chartNow));
   assert.deepEqual(chart.segments.map((segment) => segment.map((sample) => sample.pulses)), [[2, 3, 7], [0]]);
   assert.deepEqual(readings.map((reading) => reading.pulses), [0, 7, 3, 2]);
 });
 
 test('chart never rescales other sample intervals and retains duplicate timestamps as separate points', () => {
   const readings = [chartSample(15_000, 8, 1000), chartSample(30_000, 9, null), chartSample(0, 3), chartSample(0, 4)];
-  const chart = buildPulseChart(readings, pulseChartWindow('30m', chartNow));
+  const chart = buildPulseChart(readings, pulseChartWindow('1h', chartNow));
   assert.deepEqual(chart.samples.map((sample) => sample.pulses), [3, 4]);
   assert.equal(chart.otherIntervals, 2);
   assert.deepEqual(chart.segments.map((segment) => segment.length), [1, 1]);
@@ -128,7 +129,7 @@ test('chart never rescales other sample intervals and retains duplicate timestam
 
 test('chart filters invalid values without introducing samples or losing real zero-pulse readings', () => {
   const readings = [chartSample(0, 0), { ...chartSample(15_000), pulses: null }, { ...chartSample(30_000), received_at: 'invalid' }];
-  const chart = buildPulseChart(readings, pulseChartWindow('30m', chartNow));
+  const chart = buildPulseChart(readings, pulseChartWindow('1h', chartNow));
   assert.deepEqual(chart.samples.map((sample) => sample.pulses), [0]);
   assert.equal(chart.invalidSamples, 1);
 });
@@ -137,16 +138,57 @@ test('chart timestamp labels use Philippine Time including the date across midni
   const midnight = Date.parse('2026-11-13T17:30:00Z');
   assert.match(formatPulseTimestamp(midnight), /Nov 14, 2026/);
   assert.match(formatPulseTimestamp(midnight), /01:30:00 PHT$/);
-  assert.equal(formatPulseTimestamp(midnight, '30m'), '01:30');
-  assert.match(formatPulseTimestamp(midnight, '24h'), /Nov 14/);
+  assert.equal(formatPulseTimestamp(midnight, 30 * 60_000), '01:30');
+  assert.match(formatPulseTimestamp(midnight, 86_400_000), /Nov 14/);
+  assert.equal(formatPulseTimestamp(midnight, 5 * 60_000), '01:30:00');
+});
+
+test('long spans group samples into bars that total pulses and skip periods without samples', () => {
+  assert.equal(pulseChartBucketMs(15 * 60_000), null);
+  assert.equal(pulseChartBucketMs(2 * 3_600_000), null);
+  assert.equal(pulseChartBucketMs(6 * 3_600_000), 300_000);
+  assert.equal(pulseChartBucketMs(86_400_000), 3_600_000);
+  assert.equal(pulseChartBucketMs(7 * 86_400_000), 21_600_000);
+  assert.equal(pulseBucketLabel(300_000), '5 minutes');
+  assert.equal(pulseBucketLabel(3_600_000), 'hour');
+  assert.equal(pulseBucketLabel(21_600_000), '6 hours');
+  const bucketStart = Date.parse('2026-11-15T07:00:00Z');
+  const buckets = bucketPulseSamples([
+    { timestamp: bucketStart + 15_000, pulses: 4 }, { timestamp: bucketStart + 30_000, pulses: 0 },
+    { timestamp: bucketStart + 299_999, pulses: 6 }, { timestamp: bucketStart + 3_600_000, pulses: 2 },
+  ], 300_000);
+  assert.deepEqual(buckets, [
+    { start: bucketStart, end: bucketStart + 300_000, pulses: 10, samples: 3 },
+    { start: bucketStart + 3_600_000, end: bucketStart + 3_900_000, pulses: 2, samples: 1 },
+  ]);
+});
+
+test('the latest burst is the newest run of 15-second samples, padded to at least three minutes', () => {
+  assert.equal(latestPulseBurst([]), null);
+  const readings = [chartSample(3_600_000, 5), chartSample(120_000, 1), chartSample(105_000, 9), chartSample(90_000, 3), chartSample(0, 2, 1000)];
+  const burst = latestPulseBurst(readings)!;
+  assert.equal(burst.first, chartNow - 120_000);
+  assert.equal(burst.last, chartNow - 90_000);
+  assert.ok(burst.window.start < burst.first && burst.window.end > burst.last);
+  assert.equal(burst.window.end - burst.window.start, 180_000);
+});
+
+test('incremental chart reads append new rows, drop duplicates, and trim rows that left the window', () => {
+  const window = pulseChartWindow('15m', chartNow);
+  const previous = applyRoomTelemetryReport(createRoomTelemetry(), { ...roomReport(), chart: { status: 'records', rows: [chartSample(20 * 60_000), chartSample(60_000), chartSample(30_000)] } }, window);
+  const nextWindow = pulseChartWindow('15m', chartNow + 15_000);
+  const next = applyRoomTelemetryReport(previous, { ...roomReport(), chart: { status: 'records', rows: [chartSample(30_000), chartSample(-15_000)] } }, nextWindow, chartNow - 30_000);
+  assert.deepEqual(next.chartReadings.value!.map((row) => row.id), [60_000, 30_000, -15_000]);
+  const full = applyRoomTelemetryReport(previous, { ...roomReport(), chart: { status: 'records', rows: [chartSample(0)] } }, nextWindow);
+  assert.deepEqual(full.chartReadings.value!.map((row) => row.id), [0]);
 });
 
 test('chart cache is independent of latest records and is discarded when a different requested range fails', () => {
-  const shortWindow = pulseChartWindow('30m', chartNow);
+  const shortWindow = pulseChartWindow('1h', chartNow);
   const previous = applyRoomTelemetryReport(createRoomTelemetry(), roomReport(), shortWindow);
   const failed = roomReport();
   failed.chart = { status: 'error', error: { kind: 'network', code: 'FETCH_FAILED', message: 'Unavailable' } };
-  const sameRange = applyRoomTelemetryReport(previous, failed, pulseChartWindow('30m', chartNow + 20_000));
+  const sameRange = applyRoomTelemetryReport(previous, failed, pulseChartWindow('1h', chartNow + 20_000));
   assert.equal(sameRange.chartReadings.value, previous.chartReadings.value);
   assert.equal(sameRange.readings.error, null);
   const newRange = applyRoomTelemetryReport(previous, failed, pulseChartWindow('24h', chartNow));

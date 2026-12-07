@@ -44,7 +44,8 @@ test('chart defaults to 30 minutes, separates sessions, switches ranges, and pre
   await page.goto('/rooms/room-1');
   const range = page.getByLabel('Time range', { exact: true });
   const curve = page.locator('.rd-flow__series .recharts-line-curve');
-  await expect(range).toHaveValue('30m');
+  await expect(range).toHaveValue('15m');
+  await expect(page.locator('.rd-pulse-chart__live')).toHaveText('Live');
   await expect(page.locator('.rd-flow__series circle')).toHaveCount(4);
   await expect(curve).toHaveAttribute('d', /^M[^ML]+L[^ML]+M[^ML]+L[^ML]+$/);
   const xs = await page.locator('.rd-flow__series circle').evaluateAll((points) => points.map((point) => Number(point.getAttribute('cx'))));
@@ -64,37 +65,52 @@ test('chart defaults to 30 minutes, separates sessions, switches ranges, and pre
   await expect(page.getByRole('tooltip')).toContainText('Raw pulses: 11');
   await page.keyboard.press('Escape');
   await expect(page.getByRole('tooltip')).toHaveCount(0);
-  await range.selectOption('5m');
-  await expect(page.locator('.rd-flow__series circle')).toHaveCount(2);
   await expect(page.getByRole('button', { name: /\b0 pulses\b/ })).toBeVisible();
-  await expect(curve).toHaveAttribute('d', /^M[^ML]+L[^ML]+$/);
   await range.selectOption('1h');
   await expect(page.locator('.rd-flow__series circle')).toHaveCount(5);
   await expect(curve).toHaveAttribute('d', /^M[^ML]+M[^ML]+L[^ML]+M[^ML]+L[^ML]+$/);
+  // Drag across the newest part of the plot to zoom in, then reset.
+  const plot = (await page.locator('.rd-flow__plot').boundingBox())!;
+  await page.mouse.move(plot.x + plot.width * 0.9, plot.y + 40);
+  await page.mouse.down();
+  await page.mouse.move(plot.x + plot.width - 2, plot.y + 40, { steps: 5 });
+  await page.mouse.up();
+  await expect(page.getByRole('button', { name: 'Reset zoom' })).toBeVisible();
+  await expect(page.locator('.rd-flow__series circle')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Reset zoom' }).click();
+  await expect(page.locator('.rd-flow__series circle')).toHaveCount(5);
   await range.selectOption('24h');
-  await expect(page.locator('.rd-flow__series circle')).toHaveCount(6);
-  await expect(curve).toHaveAttribute('d', /^M[^ML]+M[^ML]+M[^ML]+L[^ML]+M[^ML]+L[^ML]+$/);
+  await expect(page.locator('.rd-pulse-chart__unit')).toHaveText('Total pulses per hour');
+  await expect(page.locator('.rd-flow__series circle')).toHaveCount(0);
+  const bars = page.locator('.rd-pulse-bars rect');
+  await expect.poll(() => bars.count()).toBeGreaterThanOrEqual(3);
+  expect(await bars.count()).toBeLessThanOrEqual(5);
+  await bars.last().focus();
+  await expect(page.getByRole('tooltip')).toContainText('Total pulses:');
+  await expect(page.getByRole('tooltip')).toContainText('Samples:');
   await page.getByText('Recorded samples (7)', { exact: true }).click();
   await expect(page.getByRole('table', { name: 'Recorded pulse measurements' }).getByRole('cell', { name: '444', exact: true })).toBeVisible();
 });
 
-test('an empty selected period does not fall back to historical lines or rescale other intervals', async ({ page, context }) => {
+test('an empty selected period fits the chart to the latest burst and labels it as last activity', async ({ page, context }) => {
   const now = Date.now();
   await mockRecords(context, [sample(now, 2 * 3_600_000, 88, 1), sample(now, 86_400_000 * 4, 99, 2), sample(now, 15_000, 5, 3, 1000)]);
   await page.goto('/rooms/room-1');
-  await expect(page.getByText('No measurements during this period', { exact: true })).toBeVisible();
-  await expect(page.locator('.rd-flow__series')).toHaveCount(0);
-  await expect(page.getByText('The chart uses 15-second samples. See recorded samples for other intervals.')).toBeVisible();
-  await page.getByLabel('Time range', { exact: true }).selectOption('1h');
-  await expect(page.getByText('No measurements during this period', { exact: true })).toBeVisible();
-  await page.getByLabel('Time range', { exact: true }).selectOption('24h');
+  const notice = page.locator('.rd-pulse-chart__notice');
+  await expect(notice).toContainText('No flow in the last 15 minutes. Showing the last activity');
+  await expect(page.locator('.rd-pulse-chart__live')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /\b88 pulses\b/ })).toBeVisible();
   await expect(page.locator('.rd-flow__series circle')).toHaveCount(1);
-  await expect(page.locator('.rd-flow__series .recharts-line-curve')).toHaveCount(0);
+  await page.getByLabel('Time range', { exact: true }).selectOption('1h');
+  await expect(notice).toContainText('No flow in the last 1 hour.');
+  await page.getByLabel('Time range', { exact: true }).selectOption('24h');
+  await expect(notice).toHaveCount(0);
+  await expect(page.locator('.rd-pulse-bars rect')).toHaveCount(1);
   await page.getByText('Recorded samples (3)', { exact: true }).click();
   await expect(page.getByRole('table', { name: 'Recorded pulse measurements' }).locator('tbody tr')).toHaveCount(3);
 });
 
-test('24-hour queries page through API row caps instead of truncating the chart to the latest 60 samples', async ({ page, context }) => {
+test('24-hour queries page through API row caps and group every sample into hourly bars', async ({ page, context }) => {
   const now = Date.now();
   await page.clock.install({ time: new Date(now) });
   const rows = Array.from({ length: 1105 }, (_, index) => sample(now, index * 15000, index % 40, index));
@@ -105,11 +121,15 @@ test('24-hour queries page through API row caps instead of truncating the chart 
     if (duration === 86_400_000) offsets.push(Number(url.searchParams.get('offset')));
   });
   await page.goto('/rooms/room-1');
-  await expect(page.locator('.rd-flow__series circle')).toHaveCount(120);
+  await expect(page.locator('.rd-flow__series circle')).toHaveCount(60);
   await page.getByLabel('Time range', { exact: true }).selectOption('24h');
-  await expect(page.locator('.rd-flow__series circle')).toHaveCount(1105);
+  const bars = page.locator('.rd-pulse-bars rect');
+  await expect.poll(() => bars.count()).toBeGreaterThanOrEqual(5);
+  expect(await bars.count()).toBeLessThanOrEqual(6);
   expect(offsets).toEqual([0, 500, 1000]);
-  await expect(page.locator('.rd-flow__series .recharts-line-curve')).toHaveAttribute('d', /^M[^M]+$/);
+  // Every sample is counted once across the bars.
+  const totals = await bars.evaluateAll((rects) => rects.reduce((sum, rect) => sum + Number(/from (\d+) samples/.exec(rect.getAttribute('aria-label')!)![1]), 0));
+  expect(totals).toBe(1105);
   await page.getByText('Recorded samples (60)', { exact: true }).click();
   await expect(page.getByRole('table', { name: 'Recorded pulse measurements' }).locator('tbody tr')).toHaveCount(60);
 });
@@ -130,20 +150,22 @@ test.describe('legacy demo parameter', () => {
   });
 });
 
-test('changing range aborts older chart requests and preserves the 20-second refresh for the selected period', async ({ page, context }) => {
+test('changing range aborts older chart requests and later refreshes only read rows after the newest one', async ({ page, context }) => {
   const now = Date.now();
   await page.clock.install({ time: new Date(now) });
   let release!: () => void;
   let pending = 0;
   let hourlyReads = 0;
+  let incrementalReads = 0;
   const waiting = new Promise<void>((resolve) => { release = resolve; });
   await mockRecords(context, [sample(now, 15_000, 42, 1)]);
   await context.route('**/rest/v1/flow_readings*', async (route) => {
     const filters = new URL(route.request().url()).searchParams.getAll('received_at');
     if (filters.length) {
       const duration = Date.parse(filters.find((filter) => filter.startsWith('lte.'))!.slice(4)) - Date.parse(filters.find((filter) => filter.startsWith('gte.'))!.slice(4));
-      if (duration === 1_800_000) { pending++; await waiting; }
+      if (duration === 900_000) { pending++; await waiting; }
       if (duration === 3_600_000) hourlyReads++;
+      if (Date.parse(filters.find((filter) => filter.startsWith('gte.'))!.slice(4)) === now - 16_000) incrementalReads++;
     }
     await route.fallback();
   });
@@ -155,7 +177,8 @@ test('changing range aborts older chart requests and preserves the 20-second ref
   } finally { release(); }
   await expect(page.getByLabel('Time range', { exact: true })).toHaveValue('1h');
   await page.clock.runFor(20_000);
-  await expect.poll(() => hourlyReads).toBe(2);
+  await expect.poll(() => incrementalReads).toBeGreaterThanOrEqual(1);
+  expect(hourlyReads).toBe(1);
   await expect(page.locator('.rd-flow__series circle')).toHaveCount(1);
 });
 

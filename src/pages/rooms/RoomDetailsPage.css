@@ -123,6 +123,20 @@
 .rd-pulse-chart__ticks time:first-child { text-align: left; }
 .rd-pulse-chart__ticks time:last-child { text-align: right; }
 .rd-pulse-chart__caption { margin: 5px 0 0; color: var(--dashboard-muted); font-size: 11px; line-height: 16px; }
+.rd-pulse-chart__live { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; background: #e6f6ee; color: #1d6b45; font-weight: 650; }
+.rd-pulse-chart__live::before { width: 7px; height: 7px; border-radius: 50%; background: #23a36a; content: ''; animation: rd-live-pulse 2s ease-in-out infinite; }
+@keyframes rd-live-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .rd-pulse-chart__live::before { animation: none; } }
+.rd-pulse-chart__reset { min-height: 36px; padding: 5px 10px; border: 1px solid #cce5f3; border-radius: 7px; background: #edf7fc; color: #09628d; font: inherit; font-weight: 650; cursor: pointer; }
+.rd-pulse-chart__reset:hover { background: #e5f3fb; }
+.rd-pulse-chart__reset:focus-visible { outline: 3px solid #007eae; outline-offset: 2px; }
+.rd-pulse-chart__notice { margin: 0 0 6px; padding: 6px 10px; border-radius: 7px; background: #fff7e6; color: #6b4a07; font-size: 12px; line-height: 18px; }
+.rd-pulse-chart .rd-flow__plot { user-select: none; cursor: crosshair; }
+.rd-pulse-chart__selection { position: absolute; top: 0; bottom: 0; z-index: 1; border: 1px solid #44c9ed; background: rgb(68 201 237 / 18%); pointer-events: none; }
+.rd-pulse-bars { position: absolute; inset: 0; overflow: visible; }
+.rd-pulse-bars rect { fill: #09628d; cursor: pointer; outline: none; }
+.rd-pulse-bars rect:hover, .rd-pulse-bars rect.is-selected { fill: #0b80b8; }
+.rd-pulse-bars rect:focus { stroke: #44c9ed; stroke-width: 2; }
 .rd-pulse-tooltip { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 3px; width: 226px; max-width: calc(100% - 8px); padding: 8px 10px; border: 1px solid #cce5f3; border-radius: 7px; background: #fff; color: var(--dashboard-ink); box-shadow: 0 2px 6px rgb(11 39 66 / 12%); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; pointer-events: none; }
 
 .rd-panel-grid {

@@ -4,7 +4,8 @@ import type { AlertEvidenceItem, AlertRecord } from './alert-model';
 
 export const R1_ALERT_CODE = 'R1_MISSING_FLOW_SIGNAL';
 export const R2_ALERT_CODE = 'R2_UNAUTHORIZED_WATER_FLOW';
-export const TAPFLOW_ALERT_CODES = [R1_ALERT_CODE, R2_ALERT_CODE] as const;
+export const R3_ALERT_CODE = 'R3_CONTINUOUS_WATER_USAGE';
+export const TAPFLOW_ALERT_CODES = [R1_ALERT_CODE, R2_ALERT_CODE, R3_ALERT_CODE] as const;
 export const R1_ALERT_TABLE = 'tapflow_r1_alerts';
 const timestampPattern = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -77,6 +78,57 @@ function parseR2Evidence(raw: unknown): AlertEvidenceItem[] {
   return items;
 }
 
+/** Round a detector duration to whole seconds and show it as h/min/s, e.g. 60.116389 -> "1 min". */
+export function formatElapsedSeconds(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  const total = Math.round(value);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const parts = [hours && `${hours} h`, minutes && `${minutes} min`, (seconds || total === 0) && `${seconds} s`];
+  return parts.filter(Boolean).join(' ');
+}
+
+function parseR3Evidence(raw: unknown): AlertEvidenceItem[] {
+  if (!isObject(raw)) return [];
+  const items: AlertEvidenceItem[] = [];
+  const elapsed = formatElapsedSeconds(raw.elapsed_seconds);
+  if (elapsed) items.push({ label: 'Elapsed time', value: elapsed });
+  const confirmation = formatElapsedSeconds(raw.confirmation_seconds);
+  if (confirmation) items.push({ label: 'Confirmation window', value: confirmation });
+  for (const [key, label] of [['latest_pulse_hz', 'Latest pulse rate'], ['minimum_pulse_hz', 'Minimum pulse rate']]) {
+    const value = raw[key];
+    const formatted = typeof value === 'number' && value >= 0 ? formatAlertMeasurement(value, 'pulses/s') : null;
+    if (formatted !== null) items.push({ label, value: formatted });
+  }
+  for (const [key, label] of [['started_at', 'Flow started at'], ['last_observed_at', 'Last observed at'],
+    ['status_reported_at', 'Status reported at']]) {
+    const dateTime = parseTimestamp(raw[key]);
+    if (dateTime) items.push({ label, value: `${formatAlertTimestamp(dateTime)} PHT`, dateTime });
+  }
+  return items;
+}
+
+const alertPresentation = {
+  [R1_ALERT_CODE]: {
+    title: 'Possible Flow Sensor Failure',
+    describe: (room: string) => `The Main sensor detected water flow while ${room} reported zero flow pulses during an authorized water-use session. Possible cause: sensor malfunction or disconnected signal wiring.`,
+    evidence: parseR1Evidence,
+  },
+  [R2_ALERT_CODE]: {
+    title: 'Unauthorized Water Flow',
+    describe: (room: string) => `${room} reported sustained water-flow pulses while recent room status indicated an inactive RFID session and a valve commanded OFF.`,
+    evidence: parseR2Evidence,
+  },
+  [R3_ALERT_CODE]: {
+    title: 'Continuous Water Usage',
+    describe: (room: string) => `${room} reported uninterrupted water flow during an authorized RFID session for longer than the confirmation window. Check for a tap left running or a leak.`,
+    evidence: parseR3Evidence,
+  },
+} satisfies Record<typeof TAPFLOW_ALERT_CODES[number], {
+  title: string; describe: (room: string) => string; evidence: (raw: unknown) => AlertEvidenceItem[];
+}>;
+
 export function parseR1Alert(row: unknown): AlertRecord | null {
   return isObject(row) && row.code === R1_ALERT_CODE ? parseTapFlowAlert(row) : null;
 }
@@ -89,11 +141,9 @@ export function parseTapFlowAlert(row: unknown): AlertRecord | null {
   const status = row.status === 'ACTIVE' ? 'active' : row.status === 'RESOLVED' ? 'resolved' : null;
   if (!id || !timestamp || !room || !status) return null;
 
-  const isR2 = row.code === R2_ALERT_CODE;
-  const title = isR2 ? 'Unauthorized Water Flow' : 'Possible Flow Sensor Failure';
-  const description = isR2
-    ? `${room.name} reported sustained water-flow pulses while recent room status indicated an inactive RFID session and a valve commanded OFF.`
-    : `The Main sensor detected water flow while ${room.name} reported zero flow pulses during an authorized water-use session. Possible cause: sensor malfunction or disconnected signal wiring.`;
+  const presentation = alertPresentation[row.code];
+  const { title } = presentation;
+  const description = presentation.describe(room.name);
   return {
     id,
     target: { kind: 'room', roomId: room.id },
@@ -109,6 +159,6 @@ export function parseTapFlowAlert(row: unknown): AlertRecord | null {
       ? row.resolved_by : undefined,
     resolutionRemark: status === 'resolved' && typeof row.resolution_remark === 'string'
       ? row.resolution_remark.trim() || undefined : undefined,
-    evidence: isR2 ? parseR2Evidence(row.evidence) : parseR1Evidence(row.evidence),
+    evidence: presentation.evidence(row.evidence),
   };
 }

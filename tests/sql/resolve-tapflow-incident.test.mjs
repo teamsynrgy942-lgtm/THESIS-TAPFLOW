@@ -8,6 +8,7 @@ import { PGlite } from '@electric-sql/pglite';
 // or the installed R1 detector's behavior.
 const reviewedSetup = await readFile(new URL('../../supabase/drafts/resolve_tapflow_incident.sql', import.meta.url), 'utf8');
 const r2Proposal = await readFile(new URL('../../supabase/drafts/resolve_tapflow_incident_r2.sql', import.meta.url), 'utf8');
+const r3Migration = await readFile(new URL('../../supabase/drafts/resolve_tapflow_incident_r3.sql', import.meta.url), 'utf8');
 const baselineGuard = /do \$resolution_baseline\$[\s\S]*?\$resolution_baseline\$;/i;
 assert.equal(reviewedSetup.match(new RegExp(baselineGuard.source, 'gi'))?.length, 1);
 // Generic edge cases below use a deliberately different synthetic catalog.
@@ -21,7 +22,16 @@ const first = '9007199254740993';
 const second = '9007199254740994';
 const room1R2 = '5';
 const room3R2 = '6';
+const room2R3 = '7';
+const room3R3 = '8';
 let db;
+
+// Everything about the resolver except its body: signature, security, config, owner and ACL.
+const functionShape = `
+  select pg_get_function_identity_arguments(oid) as args, pg_get_function_arguments(oid) as defaults,
+    prorettype::regtype::text as returns, prosecdef, proconfig, proowner::regrole::text as owner,
+    array(select a::text from unnest(proacl) a order by 1) as acl
+  from pg_proc where oid = 'public.resolve_tapflow_incident(text,text)'::regprocedure`;
 
 async function rows() {
   return (await db.query('select id::text, to_jsonb(a) - \'id\' as row from public.tapflow_r1_alerts a order by id')).rows;
@@ -88,7 +98,9 @@ before(async () => {
       (3, '2026-11-27T00:00:00Z', 2, 'R1_MISSING_FLOW_SIGNAL', 'RESOLVED', '{"history":true}', '2026-11-27T00:01:00Z'),
       (4, '2026-11-27T00:00:00Z', 2, 'OTHER_RULE', 'ACTIVE', '{}', null),
       (${room1R2}, '2026-11-27T03:00:00Z', 1, 'R2_UNAUTHORIZED_WATER_FLOW', 'ACTIVE', '{"latest_pulses":17}', null),
-      (${room3R2}, '2026-11-27T03:00:00Z', 3, 'R2_UNAUTHORIZED_WATER_FLOW', 'ACTIVE', '{"latest_pulses":21}', null);
+      (${room3R2}, '2026-11-27T03:00:00Z', 3, 'R2_UNAUTHORIZED_WATER_FLOW', 'ACTIVE', '{"latest_pulses":21}', null),
+      (${room2R3}, '2026-12-07T03:01:00Z', 2, 'R3_CONTINUOUS_WATER_USAGE', 'ACTIVE', '{"elapsed_seconds":60.116389}', null),
+      (${room3R3}, '2026-12-07T03:05:00Z', 3, 'R3_CONTINUOUS_WATER_USAGE', 'ACTIVE', '{"elapsed_seconds":61}', null);
     alter table public.tapflow_r1_alerts enable row level security;
     create policy fixture_read on public.tapflow_r1_alerts for select to authenticated
       using(auth.uid() is not null);
@@ -126,6 +138,18 @@ before(async () => {
   }
   await db.exec(r2Proposal);
   assert.deepEqual(await rows(), rowsAfterSetup, 'The R2 proposal must not update existing rows on installation.');
+  const r2Function = (await db.query(functionShape)).rows;
+  await db.exec('begin');
+  try {
+    await db.query('insert into tapflow_private.r1_staff(user_id) values ($1::uuid)', [staff]);
+    await asRole('authenticated', staff, () => reject(() => resolve(room2R3), 'P0002'));
+  } finally {
+    await db.exec('rollback');
+  }
+  await db.exec(r3Migration);
+  assert.deepEqual(await rows(), rowsAfterSetup, 'The R3 migration must not update existing rows on installation.');
+  assert.deepEqual((await db.query(functionShape)).rows, r2Function,
+    'The R3 migration must keep the signature, SECURITY DEFINER, search_path, owner and EXECUTE grants.');
   assert.deepEqual(await access(), originalAccess, 'Installation must preserve alert RLS and table privileges.');
   assert.deepEqual(await db.query(`
     select has_schema_privilege('service_role', 'tapflow_private', 'USAGE') as schema_usage,
@@ -239,4 +263,38 @@ test('invalid IDs, other rules, absent IDs and overlong remarks cannot mutate in
     await reject(() => resolve(first, 'x'.repeat(2001)), '22023');
   });
   assert.deepEqual(await rows(), before);
+});
+
+test('the R3 migration resolves only the selected R3 incident, with audit fields, staff check and retry semantics', async () => {
+  const before = await rows();
+  await asRole('authenticated', ordinary, () => reject(() => resolve(room2R3), '42501'));
+  await db.query('insert into tapflow_private.r1_staff(user_id) values ($1::uuid), ($2::uuid)', [staff, otherStaff]);
+  const result = await asRole('authenticated', staff, () => resolve(room2R3, '  Closed the tap left running.  '));
+  assert.equal(result.id, room2R3);
+  assert.equal(result.code, 'R3_CONTINUOUS_WATER_USAGE');
+  assert.equal(result.room_id, 2);
+  assert.equal(result.status, 'RESOLVED');
+  assert.equal(result.resolved_by, staff);
+  assert.equal(result.resolution_remark, 'Closed the tap left running.');
+  assert.ok(result.resolved_at);
+  assert.deepEqual(result.evidence, { elapsed_seconds: 60.116389 });
+  assert.equal('private_confidential' in result, false);
+  assert.deepEqual(await asRole('authenticated', otherStaff, () => resolve(room2R3, 'Later remark')), result);
+  const after = await rows();
+  assert.equal(after.length, before.length, 'The resolved R3 incident stays in history.');
+  assert.deepEqual(after.filter(({ id }) => id !== room2R3), before.filter(({ id }) => id !== room2R3));
+  const changed = after.find(({ id }) => id === room2R3).row;
+  const original = before.find(({ id }) => id === room2R3).row;
+  assert.equal(changed.detected_at, original.detected_at);
+  assert.equal(after.find(({ id }) => id === room3R3).row.status, 'ACTIVE');
+});
+
+test('after the R3 migration, R1 and R2 incidents still resolve', async () => {
+  await db.query('insert into tapflow_private.r1_staff(user_id) values ($1::uuid)', [staff]);
+  for (const [id, code] of [[first, 'R1_MISSING_FLOW_SIGNAL'], [room3R2, 'R2_UNAUTHORIZED_WATER_FLOW']]) {
+    const result = await asRole('authenticated', staff, () => resolve(id));
+    assert.equal(result.code, code);
+    assert.equal(result.status, 'RESOLVED');
+    assert.equal(result.resolved_by, staff);
+  }
 });

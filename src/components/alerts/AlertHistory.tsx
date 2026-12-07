@@ -4,7 +4,7 @@ import type { R1RealtimeState } from '../../features/alerts/r1-alert-realtime';
 import type { IncidentToResolve } from '../../features/alerts/r1-incident-actions';
 import type { Room } from '../../features/dashboard/dashboard-model';
 import { formatAlertTimestamp, getAlertTargetLabel, orderAlertRecords } from '../../features/alerts/alert-model';
-import { isTapFlowAlertCode, R2_ALERT_CODE } from '../../features/alerts/r1-alert-model';
+import { isTapFlowAlertCode, R1_ALERT_CODE } from '../../features/alerts/r1-alert-model';
 import { AlertBadge, AlertSeverityBadge } from './AlertBadge';
 import { AlertEvidence } from './AlertEvidence';
 import { AlertIcon } from './AlertIcon';
@@ -90,7 +90,8 @@ function AlertHistoryRow({ record, rooms, showSeverity, canResolve, onResolve }:
   const dialog = useRef<HTMLDialogElement>(null);
   const dialogId = useId();
   const mayResolve = active && canResolve && !!onResolve && isTapFlowAlertCode(record.detectionRule);
-  const isR2 = record.detectionRule === R2_ALERT_CODE;
+  // R2 and R3 are water-flow incidents that staff must inspect before resolving.
+  const needsInspection = record.detectionRule !== R1_ALERT_CODE;
   const roomLabel = getAlertTargetLabel(record.target, rooms);
   const alertTitle = record.title ?? record.detectionRule;
 
@@ -164,8 +165,8 @@ function AlertHistoryRow({ record, rooms, showSeverity, canResolve, onResolve }:
           <form onSubmit={(event) => { event.preventDefault(); void resolve(); }} aria-busy={pending}>
             <h2 id={`${dialogId}-title`}>Mark alert as resolved</h2>
             <p id={`${dialogId}-description`}>
-              Resolve alert #{record.id} for {roomLabel}{isR2 ? ` (${alertTitle})` : ''}?{' '}
-              {isR2 && 'Confirm that you inspected the incident and addressed its cause. '}
+              Resolve alert #{record.id} for {roomLabel}{needsInspection ? ` (${alertTitle})` : ''}?{' '}
+              {needsInspection && 'Confirm that you inspected the incident and addressed its cause. '}
               The alert will remain in history.
             </p>
             <label htmlFor={`${dialogId}-remark`}>Remark (optional)</label>

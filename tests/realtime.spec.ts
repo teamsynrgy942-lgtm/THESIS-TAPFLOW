@@ -99,15 +99,16 @@ test('Room Details refreshes selected-room metrics, history, and current chart r
   realtime.change('flow_readings', 'INSERT', { device_id: 'room2' });
   realtime.change('room_status', 'UPDATE', { room_id: 2 });
   realtime.change('flow_readings', 'INSERT', { device_id: 'room1' });
-  await expect(chartPoint).toHaveAttribute('aria-label', /\b55 pulses\b/);
+  // The mock serves each new value as a new row, so the chart appends it after the earlier sample.
+  await expect(chartPoint.last()).toHaveAttribute('aria-label', /\b55 pulses\b/);
   await expect(page.locator('.rd-data-status')).toContainText('Last checked:');
   expect(state.calls.length - before).toBe(3);
   expect(state.calls.slice(before).every((url) => url.searchParams.get('device_id') === 'eq.room1'
     || url.searchParams.get('room_id') === 'in.(1)')).toBe(true);
   const chart = state.calls.slice(before).find((url) => url.searchParams.has('received_at'))!;
   const bounds = chart.searchParams.getAll('received_at');
-  expect(Date.parse(bounds.find((bound) => bound.startsWith('lte.'))!.slice(4))
-    - Date.parse(bounds.find((bound) => bound.startsWith('gte.'))!.slice(4))).toBe(3_600_000);
+  // After the first full read of the hour, refreshes only ask for rows from the newest received sample on.
+  expect(Date.parse(bounds.find((bound) => bound.startsWith('gte.'))!.slice(4))).toBe(now - 1000);
   await page.getByText('Recorded samples (1)', { exact: true }).click();
   await expect(page.getByRole('table', { name: 'Recorded pulse measurements' }).locator('tbody td:nth-child(2)')).toHaveText(['55']);
   state.commandedOn = true;
@@ -125,7 +126,7 @@ test('Room Details refreshes selected-room metrics, history, and current chart r
   state.pulses.room2 = 66;
   realtime.change('flow_readings', 'INSERT', { device_id: 'room1' });
   realtime.change('flow_readings', 'INSERT', { device_id: 'room2' });
-  await expect(chartPoint).toHaveAttribute('aria-label', /\b66 pulses\b/);
+  await expect(chartPoint.last()).toHaveAttribute('aria-label', /\b66 pulses\b/);
   await expect(page.locator('.rd-data-status')).toContainText('Last checked:');
   expect(state.calls.length - selectedReads).toBe(3);
   const elapsed = await page.evaluate(() => Date.now()) - now;
@@ -215,7 +216,7 @@ test('20-second polling remains available when Realtime never subscribes', async
   const before = state.calls.length;
   state.pulses.room1 = 77;
   await page.clock.fastForward(20_000);
-  await expect(chartPoint).toHaveAttribute('aria-label', /\b77 pulses\b/);
+  await expect(chartPoint.last()).toHaveAttribute('aria-label', /\b77 pulses\b/);
   expect(state.calls.length - before).toBe(3);
   expect(realtime.activeCount).toBe(0);
 });

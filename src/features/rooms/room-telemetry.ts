@@ -25,13 +25,29 @@ function applyResult<T, R>(previous: LatestRecord<R>, result: QueryResult<T>, se
   return { value: clear ? null : previous.value, loaded: true, error: result.error };
 }
 
-export function applyRoomTelemetryReport(previous: RoomTelemetry, report: RoomTelemetryReport, window?: PulseChartWindow): RoomTelemetry {
+/** Merge rows by id, keeping only rows inside the current window, oldest first. */
+export function mergeChartRows(previous: readonly FlowReading[], incoming: readonly FlowReading[], window: PulseChartWindow): FlowReading[] {
+  const byId = new Map<string, FlowReading>();
+  for (const row of [...previous, ...incoming]) byId.set(String(row.id), row);
+  return [...byId.values()].filter((row) => {
+    const timestamp = row.received_at ? Date.parse(row.received_at) : NaN;
+    return Number.isFinite(timestamp) && timestamp >= window.start;
+  }).sort((a, b) => Date.parse(a.received_at!) - Date.parse(b.received_at!));
+}
+
+/**
+ * `fetchedFrom` marks an incremental chart read (only rows at or after that time were requested);
+ * those rows are appended to the previous chart rows instead of replacing them.
+ */
+export function applyRoomTelemetryReport(previous: RoomTelemetry, report: RoomTelemetryReport, window?: PulseChartWindow, fetchedFrom?: number): RoomTelemetry {
   const failed: QueryResult<never> = report.status === 'blocked'
     ? { status: 'error', error: report.error } : { status: 'empty', rows: [] };
   const sameRange = !window || (previous.chartWindow && previous.chartWindow.end - previous.chartWindow.start === window.end - window.start);
+  const incremental = Boolean(sameRange && window && fetchedFrom != null && fetchedFrom > window.start && previous.chartReadings.value);
   return {
     readings: applyResult(previous.readings, report.status === 'complete' ? report.readings : failed, (rows) => rows),
-    chartReadings: applyResult(sameRange ? previous.chartReadings : createRoomTelemetry().chartReadings, report.status === 'complete' ? report.chart : failed, (rows) => rows),
+    chartReadings: applyResult(sameRange ? previous.chartReadings : createRoomTelemetry().chartReadings, report.status === 'complete' ? report.chart : failed,
+      (rows) => incremental ? mergeChartRows(previous.chartReadings.value!, rows, window!) : rows),
     chartWindow: window ?? previous.chartWindow,
     status: applyResult(previous.status, report.status === 'complete' ? report.room : failed, (rows) => rows[0] ?? null),
     checkedAt: report.checkedAt,
@@ -51,10 +67,10 @@ export function pulseChartSamples(readings: readonly FlowReading[]) {
 }
 
 export const pulseChartRanges = [
-  { id: '5m', label: 'Last 5 minutes', milliseconds: 5 * 60_000 },
-  { id: '30m', label: 'Last 30 minutes', milliseconds: 30 * 60_000 },
+  { id: '15m', label: 'Live (last 15 minutes)', milliseconds: 15 * 60_000 },
   { id: '1h', label: 'Last 1 hour', milliseconds: 60 * 60_000 },
   { id: '24h', label: 'Last 24 hours', milliseconds: 24 * 60 * 60_000 },
+  { id: '7d', label: 'Last 7 days', milliseconds: 7 * 24 * 60 * 60_000 },
 ] as const;
 export type PulseChartRange = typeof pulseChartRanges[number]['id'];
 export const PULSE_SAMPLE_MS = 15_000;
@@ -87,16 +103,62 @@ export function buildPulseChart(readings: readonly FlowReading[], window: PulseC
   };
 }
 
+/** Short spans draw every sample; longer spans group samples into bars so bursts stay readable. */
+export function pulseChartBucketMs(spanMs: number): number | null {
+  const hour = 60 * 60_000;
+  if (spanMs <= 2 * hour) return null;
+  if (spanMs <= 8 * hour) return 5 * 60_000;
+  if (spanMs <= 48 * hour) return hour;
+  return 6 * hour;
+}
+
+export function pulseBucketLabel(bucketMs: number): string {
+  const hours = bucketMs / (60 * 60_000);
+  return hours === 1 ? 'hour' : hours > 1 ? `${hours} hours` : `${bucketMs / 60_000} minutes`;
+}
+
+export interface PulseBucket { start: number; end: number; pulses: number; samples: number }
+
+/** Total pulses per bucket. Buckets without samples are omitted so no flow is never drawn as zero flow. */
+export function bucketPulseSamples(samples: readonly { timestamp: number; pulses: number }[], bucketMs: number): PulseBucket[] {
+  const buckets = new Map<number, PulseBucket>();
+  for (const sample of samples) {
+    const start = Math.floor(sample.timestamp / bucketMs) * bucketMs;
+    const bucket = buckets.get(start) ?? { start, end: start + bucketMs, pulses: 0, samples: 0 };
+    bucket.pulses += sample.pulses;
+    bucket.samples += 1;
+    buckets.set(start, bucket);
+  }
+  return [...buckets.values()].sort((a, b) => a.start - b.start);
+}
+
+/** The most recent run of 15-second samples (gaps up to 45 s), padded so it fills the chart. */
+export function latestPulseBurst(readings: readonly FlowReading[]) {
+  const chart = buildPulseChart(readings, { start: -Infinity, end: Infinity });
+  const burst = chart.segments.at(-1);
+  if (!burst) return null;
+  const first = burst[0].timestamp;
+  const last = burst[burst.length - 1].timestamp;
+  const padding = Math.max(30_000, (last - first) * 0.08);
+  const span = Math.max(3 * 60_000, last - first + 2 * padding);
+  const middle = (first + last) / 2;
+  return { first, last, window: { start: middle - span / 2, end: middle + span / 2 } };
+}
+
 const pulseTimeFormatters = {
   tooltip: new Intl.DateTimeFormat('en-PH', {
     timeZone: 'Asia/Manila', year: 'numeric', month: 'short', day: 'numeric',
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
   }),
+  seconds: new Intl.DateTimeFormat('en-PH', { timeZone: 'Asia/Manila', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }),
   short: new Intl.DateTimeFormat('en-PH', { timeZone: 'Asia/Manila', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
   day: new Intl.DateTimeFormat('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }),
 };
 
-export function formatPulseTimestamp(timestamp: number, axisRange?: PulseChartRange): string {
-  const formatter = !axisRange ? pulseTimeFormatters.tooltip : axisRange === '24h' ? pulseTimeFormatters.day : pulseTimeFormatters.short;
-  return formatter.format(new Date(timestamp)) + (!axisRange ? ' PHT' : '');
+/** Without `axisSpanMs`, a full tooltip timestamp; with it, an axis label sized to the visible span. */
+export function formatPulseTimestamp(timestamp: number, axisSpanMs?: number): string {
+  const formatter = axisSpanMs == null ? pulseTimeFormatters.tooltip
+    : axisSpanMs > 20 * 60 * 60_000 ? pulseTimeFormatters.day
+    : axisSpanMs < 10 * 60_000 ? pulseTimeFormatters.seconds : pulseTimeFormatters.short;
+  return formatter.format(new Date(timestamp)) + (axisSpanMs == null ? ' PHT' : '');
 }

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createDashboardState } from '../../src/features/dashboard/dashboard-model.ts';
 import { formatAlertMeasurement, formatAlertTimestamp, getAlertTargetLabel, orderAlertRecords, toActiveDashboardAlerts } from '../../src/features/alerts/alert-model.ts';
 import type { AlertRecord } from '../../src/features/alerts/alert-model.ts';
-import { parseR1Alert, parseR1AlertId, parseTapFlowAlert, R1_ALERT_CODE, R2_ALERT_CODE } from '../../src/features/alerts/r1-alert-model.ts';
+import { formatElapsedSeconds, parseR1Alert, parseR1AlertId, parseTapFlowAlert, R1_ALERT_CODE, R2_ALERT_CODE, R3_ALERT_CODE, TAPFLOW_ALERT_CODES } from '../../src/features/alerts/r1-alert-model.ts';
 
 // Synthetic alert records are confined to tests.
 const activeFixture: AlertRecord = {
@@ -183,4 +183,66 @@ test('R2 history retains resolved incidents with partial evidence', () => {
   assert.equal(record.resolvedAt, resolvedAt);
   assert.deepEqual(record.evidence, [{ label: 'RFID active', value: 'No' }]);
   assert.deepEqual(toActiveDashboardAlerts([record]), []);
+});
+
+// Shape matches the installed R3 detector's jsonb_build_object evidence.
+const backendR3 = {
+  id: '88', room_id: 2, code: R3_ALERT_CODE, status: 'ACTIVE', detected_at: '2026-12-07T03:01:00.116389+00:00',
+  evidence: {
+    room_id: 2, started_at: '2026-12-07T03:00:00+00:00', last_observed_at: '2026-12-07T03:01:00.116389+00:00',
+    latest_reading_id: 4512, elapsed_seconds: 60.116389, confirmation_seconds: 60, maximum_gap_seconds: 24,
+    minimum_pulse_hz: 0.1, latest_pulse_hz: 2.4667, status_reported_at: '2026-12-07T03:00:55+00:00',
+    timing_basis: 'server receipt',
+  },
+};
+
+test('R3 is part of the code filter and displays as Continuous Water Usage', () => {
+  assert.deepEqual([...TAPFLOW_ALERT_CODES], [R1_ALERT_CODE, R2_ALERT_CODE, R3_ALERT_CODE]);
+  const record = parseTapFlowAlert(backendR3);
+  assert.ok(record);
+  assert.equal(record.detectionRule, 'R3_CONTINUOUS_WATER_USAGE');
+  assert.equal(record.title, 'Continuous Water Usage');
+  assert.equal(record.message, 'Continuous Water Usage');
+  assert.deepEqual(record.target, { kind: 'room', roomId: 'room-2' });
+  assert.equal(record.status, 'active');
+  assert.equal(record.timestamp, backendR3.detected_at);
+  assert.match(record.description ?? '', /^Room 2 reported uninterrupted water flow/);
+  assert.deepEqual(record.evidence, [
+    { label: 'Elapsed time', value: '1 min' },
+    { label: 'Confirmation window', value: '1 min' },
+    { label: 'Latest pulse rate', value: '2.467 pulses/s' },
+    { label: 'Minimum pulse rate', value: '0.1 pulses/s' },
+    { label: 'Flow started at', value: 'Dec 7, 2026, 11:00 AM PHT', dateTime: backendR3.evidence.started_at },
+    { label: 'Last observed at', value: 'Dec 7, 2026, 11:01 AM PHT', dateTime: backendR3.evidence.last_observed_at },
+    { label: 'Status reported at', value: 'Dec 7, 2026, 11:00 AM PHT', dateTime: backendR3.evidence.status_reported_at },
+  ]);
+  assert.equal(parseR1Alert(backendR3), null);
+  assert.deepEqual(toActiveDashboardAlerts([record]), [
+    { id: '88', roomId: 'room-2', message: 'Continuous Water Usage', severity: undefined },
+  ]);
+});
+
+test('R3 omits missing elapsed time and keeps resolved history', () => {
+  const resolvedAt = '2026-12-07T03:10:00+00:00';
+  const record = parseTapFlowAlert({
+    ...backendR3, status: 'RESOLVED', resolved_at: resolvedAt,
+    evidence: { elapsed_seconds: null, latest_pulse_hz: 'fast' },
+  });
+  assert.ok(record);
+  assert.equal(record.status, 'resolved');
+  assert.equal(record.resolvedAt, resolvedAt);
+  assert.deepEqual(record.evidence, []);
+  for (const room of [1, 3]) {
+    assert.deepEqual(parseTapFlowAlert({ ...backendR3, room_id: room })?.target, { kind: 'room', roomId: `room-${room}` });
+  }
+});
+
+test('elapsed seconds round to readable durations', () => {
+  assert.equal(formatElapsedSeconds(60.116389), '1 min');
+  assert.equal(formatElapsedSeconds(59.6), '1 min');
+  assert.equal(formatElapsedSeconds(45.2), '45 s');
+  assert.equal(formatElapsedSeconds(125.4), '2 min 5 s');
+  assert.equal(formatElapsedSeconds(3725), '1 h 2 min 5 s');
+  assert.equal(formatElapsedSeconds(0), '0 s');
+  for (const invalid of [-1, Number.NaN, '60', null, undefined]) assert.equal(formatElapsedSeconds(invalid), null);
 });

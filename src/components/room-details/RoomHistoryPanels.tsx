@@ -1,7 +1,7 @@
 import { Link } from 'react-router';
 import { severityLabels } from '../../features/alerts/alert-model';
 import type { AlertRecord } from '../../features/alerts/alert-model';
-import { R2_ALERT_CODE } from '../../features/alerts/r1-alert-model';
+import { R1_ALERT_CODE } from '../../features/alerts/r1-alert-model';
 import { pulseChartWindow } from '../../features/rooms/room-telemetry';
 import type { PulseChartRange, RoomTelemetry } from '../../features/rooms/room-telemetry';
 import { formatTelemetryTime, telemetryErrorLabel } from '../../features/overview/overview-telemetry';
@@ -21,7 +21,7 @@ export function WaterFlowPanel({ telemetry, now, chartRange, onChartRangeChange 
 
   return (
     <RoomDetailPanel id="room-flow-title" title="Water flow" className="rd-flow">
-      <RoomPulseChart readings={chartReadings} now={now} range={chartRange} onRangeChange={onChartRangeChange} />
+      <RoomPulseChart readings={chartReadings} latest={telemetry.readings} now={now} range={chartRange} onRangeChange={onChartRangeChange} />
       {telemetry.readings.error && <p className="rd-sample-note rd-sample-note--error" role="alert">
         Recorded samples: {telemetryErrorLabel(telemetry.readings.error)}
         {readings.length > 0 && ' Last known records shown.'}
@@ -51,7 +51,7 @@ export function RelatedAlertsPanel({ alerts }: { alerts: readonly AlertRecord[] 
               <RoomDetailBadge tone="warning">{alert.severity ? severityLabels[alert.severity] : 'Active'}</RoomDetailBadge>
               <strong>{alert.message || alert.detectionRule}</strong>
             </div>
-            {alert.detectionRule === R2_ALERT_CODE && <>
+            {alert.detectionRule !== R1_ALERT_CODE && <>
               <p className="rd-record__description">{alert.description}</p>
               <AlertEvidence evidence={alert.evidence} className="rd-record__evidence" />
             </>}
